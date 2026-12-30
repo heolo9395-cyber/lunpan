@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>鎏金百家乐 3D</title>
+<meta name="claude:search" content="一款使用虚拟筹码的 3D 百家乐（Baccarat, Punto Banco）网页游戏。可下注庄、闲、和与对子，观看发牌翻牌动画并查看路单。深绿台呢与黄铜色赌场风格。">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@500;900&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--ink:#07161a;--panel:#0d2429;--brass:#d8b56a;--text:#f3ead6;--p:#2f6fd6;--b:#c4332f;--t:#1f9a62;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:var(--ink);color:var(--text);font-family:"Noto Serif SC",serif;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;justify-content:space-between;align-items:center;padding:8px 14px;border-bottom:1px solid #d8b56a55}
+h1{font-size:19px;color:var(--brass);font-weight:900}
+header span{font-size:13px}header b{color:var(--brass);font-size:17px;margin-left:4px}
+#stage{flex:1;min-height:180px;position:relative}
+canvas.gl{display:block}
+#msg{position:absolute;top:8px;left:0;right:0;text-align:center;font-size:20px;font-weight:900;text-shadow:0 2px 8px #000;pointer-events:none}
+#panel{background:var(--panel);border-top:2px solid var(--brass);padding:8px;display:grid;gap:7px;width:100%}
+.row{display:flex;gap:6px;justify-content:center;max-width:720px;width:100%;margin:auto}
+button{font:inherit;color:var(--text);cursor:pointer;border:1px solid #d8b56a66;background:#12333a;border-radius:6px;padding:7px 4px}
+button:disabled{opacity:.4;cursor:default}
+button:focus-visible{outline:3px solid #fff}
+.bet{flex:1;line-height:1.3;font-weight:900}
+.bet small{display:block;font-weight:500;font-size:11px;opacity:.85}
+.bet i{display:block;font-style:normal;color:#ffe29a;min-height:18px;font-size:13px}
+.chip{width:46px;height:46px;border-radius:50%;border:5px dashed #fff;font-size:12px;font-weight:900;padding:0;background:var(--c)}
+.chip.on{box-shadow:0 0 0 3px var(--brass);transform:translateY(-3px)}
+.act{flex:1}#deal{flex:2;background:var(--brass);color:#1b1204;font-weight:900;font-size:17px}
+#road{display:grid;grid-template-rows:repeat(6,13px);grid-auto-columns:13px;grid-auto-flow:column;gap:1px;overflow-x:auto;max-width:720px;width:100%;margin:auto;height:89px;background:#f3ead6;padding:3px;border-radius:4px}
+#road em{font:normal 9px/13px sans-serif;text-align:center;border-radius:50%;color:#fff}
+#stats{text-align:center;font-size:12px;opacity:.85}
+</style>
+</head>
+<body>
+<header><h1>鎏金百家乐</h1><span>虚拟余额<b id="bal"></b></span></header>
+<div id="stage"><div id="msg" role="status">请下注</div></div>
+<div id="panel">
+<div class="row" id="bets"></div>
+<div class="row" id="chips"></div>
+<div class="row"><button class="act" id="clear">清除下注</button><button class="act" id="again">重复上局</button><button id="deal">发牌</button></div>
+<div id="road" aria-label="珠盘路"></div>
+<div id="stats"></div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+if(!window.THREE){$('msg').textContent='3D 组件加载失败，请刷新页面';throw 0}
+const ZONES={pp:['闲对',11,'#1d4a8c'],p:['闲',1,'#2f6fd6'],t:['和',8,'#1f9a62'],b:['庄',0.95,'#c4332f'],bp:['庄对',11,'#8c2522']};
+const CHIPS=[[10,'#2c6fbb'],[50,'#2e8b57'],[100,'#222'],[500,'#7b3fa0'],[1000,'#c98a12']];
+let bal=10000,chip=100,bets={},last={},busy=false,shoe=[],hist=[];
+try{const s=JSON.parse(localStorage.getItem('bac'));if(s){bal=s.bal;hist=s.hist||[]}}catch(e){}
+
+const R=new THREE.WebGLRenderer({antialias:true,alpha:true});
+R.setPixelRatio(Math.min(devicePixelRatio,2));R.shadowMap.enabled=true;R.domElement.className='gl';
+$('stage').appendChild(R.domElement);
+const scene=new THREE.Scene(),cam=new THREE.PerspectiveCamera(40,1,.1,200);
+scene.add(new THREE.HemisphereLight(0xfff4dd,0x102028,.75));
+const sun=new THREE.DirectionalLight(0xffffff,.55);sun.position.set(-4,12,5);sun.castShadow=true;
+Object.assign(sun.shadow.camera,{left:-10,right:10,top:8,bottom:-8});sun.shadow.mapSize.set(1024,1024);scene.add(sun);
+
+function tex(w,h,draw){const c=document.createElement('canvas');c.width=w;c.height=h;draw(c.getContext('2d'),w,h);const t=new THREE.CanvasTexture(c);t.anisotropy=8;return t}
+function mesh(geo,mat,x=0,y=0,z=0){const m=new THREE.Mesh(geo,mat);m.position.set(x,y,z);m.castShadow=m.receiveShadow=true;scene.add(m);return m}
+const std=o=>new THREE.MeshStandardMaterial(o);
+
+// 台呢：画布尺寸 1600x1000 对应 16x10
+const felt=tex(1600,1000,(g,w,h)=>{
+ const gr=g.createRadialGradient(800,450,80,800,500,850);gr.addColorStop(0,'#11705c');gr.addColorStop(1,'#073a32');g.fillStyle=gr;g.fillRect(0,0,w,h);
+ g.strokeStyle='#d8b56a';g.textAlign='center';g.lineWidth=4;
+ g.beginPath();g.ellipse(800,500,760,465,0,0,7);g.stroke();
+ g.fillStyle='#d8b56a';g.font='900 54px "Noto Serif SC",serif';g.fillText('鎏金百家乐',800,150);
+ g.font='26px serif';g.fillText('庄赢抽佣 5%　和局退还庄闲注',800,200);
+ g.font='900 46px serif';g.fillText('闲 PLAYER',480,270);g.fillText('庄 BANKER',1120,270);
+ Object.values(ZONES).forEach(([n,o],i)=>{const x=190+i*246;g.strokeRect(x,640,236,150);g.font='900 58px serif';g.fillText(n,x+118,712);g.font='28px serif';g.fillText('1 赔 '+o,x+118,764)});
+});
+const top_=mesh(new THREE.CircleGeometry(1,96),std({map:felt,roughness:.95}));
+top_.rotation.x=-Math.PI/2;top_.scale.set(8,5,1);top_.castShadow=false;
+const rail=mesh(new THREE.TorusGeometry(1,.065,16,96),std({color:0x4a2416,roughness:.4}),0,.1,0);
+rail.rotation.x=Math.PI/2;rail.scale.set(8.3,5.3,5);
+const trim=mesh(new THREE.TorusGeometry(1,.008,8,96),std({color:0xd8b56a,metalness:.7,roughness:.3}),0,.15,0);
+trim.rotation.x=Math.PI/2;trim.scale.set(7.85,4.9,5);
+// 牌靴
+mesh(new THREE.BoxGeometry(1.7,.8,2),std({color:0x14080a,roughness:.25}),5.6,.4,-2.5).rotation.y=-.5;
+
+const backTex=tex(256,360,(g,w,h)=>{g.fillStyle='#f3ead6';g.fillRect(0,0,w,h);g.fillStyle='#7d1824';g.fillRect(14,14,228,332);g.strokeStyle='#d8b56a';g.lineWidth=2;
+ for(let i=-360;i<600;i+=28){g.beginPath();g.moveTo(i,14);g.lineTo(i+332,346);g.moveTo(i+332,14);g.lineTo(i,346);g.stroke()}});
+const faces={};
+function face(c){const k=c.r+c.s;return faces[k]||(faces[k]=tex(256,360,(g,w,h)=>{
+ g.fillStyle='#fffdf6';g.fillRect(0,0,w,h);g.fillStyle=(c.s==='♥'||c.s==='♦')?'#bd1f2d':'#111';g.textAlign='center';
+ const corner=()=>{g.font='bold 62px Georgia';g.fillText(c.r,44,64);g.font='52px serif';g.fillText(c.s,44,116)};
+ corner();g.save();g.translate(w,h);g.rotate(Math.PI);corner();g.restore();
+ g.font='150px serif';g.fillText(c.s,128,232);
+}))}
+const edge=std({color:0xeeeeee}),back=std({map:backTex,roughness:.5}),cardGeo=new THREE.BoxGeometry(1.3,.03,1.83);
+let cards=[],stacks=[];
+
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+function tween(ms,fn){return new Promise(res=>{const t0=performance.now();(function step(t){const k=Math.min(1,Math.max(0,(t-t0)/ms));fn(k*k*(3-2*k),k);k<1?requestAnimationFrame(step):res()})(t0)})}
+
+async function dealCard(c,side,i){
+ const m=mesh(cardGeo,[edge,edge,std({map:face(c),roughness:.5}),back,edge,edge],5.3,1,-2.2);
+ m.rotation.z=Math.PI;cards.push(m);
+ const sx=side==='p'?-1:1,to=i<2?{x:sx*(2.45+(i?.72:-.72)),z:-1.15,r:0}:{x:sx*2.45,z:.6,r:Math.PI/2};
+ await tween(380,k=>{m.position.set(5.3+(to.x-5.3)*k,1-.97*k+Math.sin(k*Math.PI)*1.2,-2.2+(to.z+2.2)*k);m.rotation.y=to.r*k});
+ await tween(320,k=>{m.rotation.z=Math.PI*(1-k);m.position.y=.03+Math.sin(k*Math.PI)*.9});
+}
+
+function newShoe(){
+ shoe=[];for(let d=0;d<8;d++)for(const s of '♠♥♣♦')for(const r of ['A','2','3','4','5','6','7','8','9','10','J','Q','K'])shoe.push({r,s,v:r==='A'?1:+r<10?+r:0});
+ for(let i=shoe.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[shoe[i],shoe[j]]=[shoe[j],shoe[i]]}
+}
+const pts=h=>h.reduce((a,c)=>a+c.v,0)%10;
+
+function drawStacks(){
+ stacks.forEach(m=>scene.remove(m));stacks=[];
+ Object.keys(ZONES).forEach((key,i)=>{
+  let left=bets[key]||0,n=0;
+  for(let j=CHIPS.length-1;j>=0;j--)while(left>=CHIPS[j][0]&&n<20){
+   left-=CHIPS[j][0];
+   const side=std({color:CHIPS[j][1],roughness:.4}),cap=std({color:CHIPS[j][1]});
+   cap.color.offsetHSL(0,0,.15);
+   const x=(190+i*246+118-800)/100;
+   const m=mesh(new THREE.CylinderGeometry(.42,.42,.09,32),[side,cap,cap],x,.06+n*.095,3.15);
+   const ring=new THREE.Mesh(new THREE.TorusGeometry(.3,.025,6,32),std({color:0xffffff}));
+   ring.rotation.x=Math.PI/2;ring.position.y=.05;m.add(ring);stacks.push(m);n++;
+  }
+ });
+}
+
+const total=o=>Object.values(o).reduce((a,b)=>a+b,0);
+function ui(){
+ $('bal').textContent=bal.toLocaleString();
+ for(const k in ZONES)$('a-'+k).textContent=bets[k]?bets[k].toLocaleString():'';
+ document.querySelectorAll('#bets button,#clear').forEach(b=>b.disabled=busy);
+ $('deal').disabled=busy||!total(bets);
+ $('again').disabled=busy||!total(last)||total(bets)>0||total(last)>bal;
+ if(!busy&&bal<10&&!total(bets)){bal=10000;$('msg').textContent='余额不足，已补充 10,000';$('bal').textContent='10,000'}
+ const road=$('road');road.innerHTML='';
+ hist.forEach(r=>{const e=document.createElement('em');e.textContent=ZONES[r][0];e.style.background=ZONES[r][2];road.appendChild(e)});
+ road.scrollLeft=road.scrollWidth;
+ const n=k=>hist.filter(r=>r===k).length;
+ $('stats').textContent=`共 ${hist.length} 局　庄 ${n('b')}　闲 ${n('p')}　和 ${n('t')}`;
+ drawStacks();
+}
+function place(k){
+ if(busy)return;
+ if(bal<chip){$('msg').textContent='余额不足，请换小筹码';return}
+ if(cards.length){cards.forEach(m=>scene.remove(m));cards=[]}
+ bal-=chip;bets[k]=(bets[k]||0)+chip;$('msg').textContent='请下注或发牌';ui();
+}
+
+async function play(){
+ if(busy||!total(bets))return;
+ busy=true;ui();cards.forEach(m=>scene.remove(m));cards=[];
+ if(shoe.length<20){newShoe();$('msg').textContent='洗牌中…';await wait(700)}
+ const P=[],B=[],say=()=>$('msg').textContent=`闲 ${pts(P)} 点　　庄 ${pts(B)} 点`;
+ const give=async(h,s)=>{const c=shoe.pop();h.push(c);await dealCard(c,s,h.length-1);say()};
+ await give(P,'p');await give(B,'b');await give(P,'p');await give(B,'b');
+ if(pts(P)<8&&pts(B)<8){
+  let x=null;
+  if(pts(P)<=5){await wait(400);await give(P,'p');x=P[2].v}
+  const b=pts(B);
+  const draw=x===null?b<=5:b<=2||(b===3&&x!==8)||(b===4&&x>=2&&x<=7)||(b===5&&x>=4&&x<=7)||(b===6&&(x===6||x===7));
+  if(draw){await wait(400);await give(B,'b')}
+ }
+ const p=pts(P),b=pts(B),w=p>b?'p':b>p?'b':'t';
+ const won={[w]:1,pp:P[0].r===P[1].r,bp:B[0].r===B[1].r};
+ const stake=total(bets);let back_=0;
+ for(const k in bets){
+  if(won[k])back_+=bets[k]*(1+ZONES[k][1]);
+  else if(w==='t'&&(k==='p'||k==='b'))back_+=bets[k];
+ }
+ back_=Math.round(back_*100)/100;bal=Math.round((bal+back_)*100)/100;
+ const net=Math.round((back_-stake)*100)/100;
+ $('msg').textContent=`${w==='t'?'和局':ZONES[w][0]+'赢'}　${p} 比 ${b}　${net>0?'赢得 +'+net:net<0?'输 '+-net:'持平'}`;
+ hist.push(w);if(hist.length>120)hist.shift();
+ last=bets;bets={};busy=false;
+ try{localStorage.setItem('bac',JSON.stringify({bal,hist}))}catch(e){}
+ ui();
+}
+
+for(const k in ZONES){const[n,o,c]=ZONES[k],e=document.createElement('button');e.className='bet';e.style.background=c;e.innerHTML=`${n}<small>1 赔 ${o}</small><i id="a-${k}"></i>`;e.onclick=()=>place(k);$('bets').appendChild(e)}
+CHIPS.forEach(([v,c])=>{const e=document.createElement('button');e.className='chip'+(v===chip?' on':'');e.style.setProperty('--c',c);e.textContent=v>=1000?'1K':v;e.onclick=()=>{chip=v;document.querySelectorAll('.chip').forEach(x=>x.classList.toggle('on',x===e))};$('chips').appendChild(e)});
+$('deal').onclick=play;
+$('clear').onclick=()=>{bal+=total(bets);bets={};ui()};
+$('again').onclick=()=>{bets={...last};bal-=total(bets);cards.forEach(m=>scene.remove(m));cards=[];ui()};
+
+function resize(){
+ const w=$('stage').clientWidth,h=$('stage').clientHeight;R.setSize(w,h);cam.aspect=w/h;
+ const t=Math.tan(Math.PI/9),d=Math.max(5/t,6.6/(t*cam.aspect));
+ cam.position.set(0,d*.83,d*.56+.3);cam.lookAt(0,0,.3);cam.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe($('stage'));
+newShoe();ui();resize();
+(function loop(){requestAnimationFrame(loop);R.render(scene,cam)})();
+</script>
+</body>
+</html>
